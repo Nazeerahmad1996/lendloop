@@ -1,0 +1,290 @@
+{
+  "id": "lendloopOverdueR",
+  "name": "02 - LendLoop Overdue Reminders",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lendloopErrHndlr"
+  },
+  "nodes": [
+    {
+      "id": "node-schedule",
+      "name": "Daily 09:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 220],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "cronExpression", "expression": "0 9 * * *" }]
+        }
+      }
+    },
+    {
+      "id": "node-manual",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [160, 400],
+      "parameters": {}
+    },
+    {
+      "id": "node-sign-get",
+      "name": "Sign Fetch Overdue",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 300],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_INBOUND_HMAC_SECRET || '';\nif (secret.length < 32) throw new Error('LENDLOOP_INBOUND_HMAC_SECRET not configured');\nconst baseUrl = ($env.CONVEX_SITE_URL || 'http://host.docker.internal:3211').replace(/\\/$/, '');\nconst pathWithQuery = '/api/n8n/overdue-loans';\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst nonce = crypto.randomBytes(6).toString('hex');\nconst idempotencyKey = `overdue-run:${timestamp}-${nonce}`;\nconst canonical = `v1.inbound_from_n8n.${timestamp}.GET.${pathWithQuery}.${idempotencyKey}.`;\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex');\nreturn [{ json: { url: `${baseUrl}${pathWithQuery}`, timestamp, signature, idempotencyKey } }];"
+      }
+    },
+    {
+      "id": "node-get-overdue",
+      "name": "GET Overdue Loans",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [640, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $json.timestamp }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $json.signature }}" },
+            { "name": "X-LendLoop-Idempotency-Key", "value": "={{ $json.idempotencyKey }}" }
+          ]
+        },
+        "options": { "timeout": 10000 }
+      }
+    },
+    {
+      "id": "node-if-loans",
+      "name": "Has Overdue Loans?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [880, 300],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-count",
+              "leftValue": "={{ ($json.loans || []).length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-expand",
+      "name": "Expand Overdue Loans",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 300],
+      "parameters": {
+        "jsCode": "const loans = $input.first().json.loans || [];\nreturn loans.map((loan) => ({ json: loan }));"
+      }
+    },
+    {
+      "id": "node-split",
+      "name": "Loop One Loan at a Time",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [1360, 300],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "node-sign-claim",
+      "name": "Sign Claim Before Send",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1600, 300],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_INBOUND_HMAC_SECRET || '';\nif (secret.length < 32) throw new Error('LENDLOOP_INBOUND_HMAC_SECRET not configured');\nconst baseUrl = ($env.CONVEX_SITE_URL || 'http://host.docker.internal:3211').replace(/\\/$/, '');\nconst pathWithQuery = '/api/n8n/reminder-claim';\nconst loan = $input.first().json;\nconst payload = { idempotencyKey: loan.idempotencyKey, loanId: loan.loanId, reminderDate: loan.reminderDate };\nconst signedRawBody = JSON.stringify(payload);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst canonical = `v1.inbound_from_n8n.${timestamp}.POST.${pathWithQuery}.${loan.idempotencyKey}.${signedRawBody}`;\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex');\nreturn [{ json: { loan, url: `${baseUrl}${pathWithQuery}`, timestamp, signature, idempotencyKey: loan.idempotencyKey, signedRawBody } }];"
+      }
+    },
+    {
+      "id": "node-post-claim",
+      "name": "POST Reminder Claim",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1840, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $json.timestamp }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $json.signature }}" },
+            { "name": "X-LendLoop-Idempotency-Key", "value": "={{ $json.idempotencyKey }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.signedRawBody }}",
+        "options": { "timeout": 10000 }
+      }
+    },
+    {
+      "id": "node-if-claimed",
+      "name": "Claim Granted?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [2080, 260],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-claimed",
+              "leftValue": "={{ $json.claimed === true }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-compose-reminder",
+      "name": "Compose Reminder Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2320, 200],
+      "parameters": {
+        "jsCode": "const strip = (s, max) => String(s || '').replace(/[\\u0000-\\u001F\\u007F]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, max);\nconst loopRun = $('Loop One Loan at a Time').context.currentRunIndex;\nconst loan = $('Sign Claim Before Send').first(0, loopRun).json.loan;\nconst tool = strip(loan.toolName, 80);\nconst borrower = strip(loan.borrowerFirstName, 40) || 'Neighbor';\nconst owner = strip(loan.ownerFirstName, 40) || 'your neighbor';\nconst subject = strip(`Friendly reminder: please return ${tool}`, 120);\nconst textBody = `Hi ${borrower},\\n\\nJust a friendly reminder that \"${tool}\" borrowed from ${owner} was due on ${loan.endDate} (${loan.daysOverdue} day(s) ago).\\n\\nPlease coordinate its return soon.`;\nreturn [{ json: { loan, toEmail: strip(loan.borrowerEmail, 120), subject, textBody } }];"
+      }
+    },
+    {
+      "id": "node-send-reminder",
+      "name": "Send Overdue Email (Mailpit)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [2560, 200],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "smtp": {
+          "id": "lendloopMailpitSmtp",
+          "name": "LendLoop Mailpit SMTP"
+        }
+      },
+      "parameters": {
+        "fromEmail": "reminders@lendloop.local",
+        "toEmail": "={{ $json.toEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.textBody }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "node-sign-delivered",
+      "name": "Sign Status Delivered",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2800, 140],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_INBOUND_HMAC_SECRET || '';\nif (secret.length < 32) throw new Error('LENDLOOP_INBOUND_HMAC_SECRET not configured');\nconst baseUrl = ($env.CONVEX_SITE_URL || 'http://host.docker.internal:3211').replace(/\\/$/, '');\nconst pathWithQuery = '/api/n8n/reminder-status';\nconst loopRun = $('Loop One Loan at a Time').context.currentRunIndex;\nconst loan = $('Sign Claim Before Send').first(0, loopRun).json.loan;\nconst payload = { idempotencyKey: loan.idempotencyKey, loanId: loan.loanId, reminderDate: loan.reminderDate, status: 'delivered', executionId: String($execution.id || 'local') };\nconst signedRawBody = JSON.stringify(payload);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst canonical = `v1.inbound_from_n8n.${timestamp}.POST.${pathWithQuery}.${loan.idempotencyKey}.${signedRawBody}`;\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex');\nreturn [{ json: { url: `${baseUrl}${pathWithQuery}`, timestamp, signature, idempotencyKey: loan.idempotencyKey, signedRawBody } }];"
+      }
+    },
+    {
+      "id": "node-sign-failed",
+      "name": "Sign Status Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2800, 320],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_INBOUND_HMAC_SECRET || '';\nif (secret.length < 32) throw new Error('LENDLOOP_INBOUND_HMAC_SECRET not configured');\nconst baseUrl = ($env.CONVEX_SITE_URL || 'http://host.docker.internal:3211').replace(/\\/$/, '');\nconst pathWithQuery = '/api/n8n/reminder-status';\nconst loopRun = $('Loop One Loan at a Time').context.currentRunIndex;\nconst loan = $('Sign Claim Before Send').first(0, loopRun).json.loan;\nconst rawErr = $input.first().json && $input.first().json.error;\nconst errorMsg = String(typeof rawErr === 'string' ? rawErr : (rawErr && rawErr.message) || 'SMTP reminder delivery failed').slice(0, 200);\nconst payload = { idempotencyKey: loan.idempotencyKey, loanId: loan.loanId, reminderDate: loan.reminderDate, status: 'failed', executionId: String($execution.id || 'local'), error: errorMsg };\nconst signedRawBody = JSON.stringify(payload);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst canonical = `v1.inbound_from_n8n.${timestamp}.POST.${pathWithQuery}.${loan.idempotencyKey}.${signedRawBody}`;\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex');\nreturn [{ json: { url: `${baseUrl}${pathWithQuery}`, timestamp, signature, idempotencyKey: loan.idempotencyKey, signedRawBody } }];"
+      }
+    },
+    {
+      "id": "node-post-status",
+      "name": "POST Reminder Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3040, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $json.timestamp }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $json.signature }}" },
+            { "name": "X-LendLoop-Idempotency-Key", "value": "={{ $json.idempotencyKey }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.signedRawBody }}",
+        "options": { "timeout": 10000 }
+      }
+    }
+  ],
+  "connections": {
+    "Daily 09:00 UTC": { "main": [[{ "node": "Sign Fetch Overdue", "type": "main", "index": 0 }]] },
+    "Manual Trigger": { "main": [[{ "node": "Sign Fetch Overdue", "type": "main", "index": 0 }]] },
+    "Sign Fetch Overdue": { "main": [[{ "node": "GET Overdue Loans", "type": "main", "index": 0 }]] },
+    "GET Overdue Loans": { "main": [[{ "node": "Has Overdue Loans?", "type": "main", "index": 0 }]] },
+    "Has Overdue Loans?": { "main": [[{ "node": "Expand Overdue Loans", "type": "main", "index": 0 }], []] },
+    "Expand Overdue Loans": { "main": [[{ "node": "Loop One Loan at a Time", "type": "main", "index": 0 }]] },
+    "Loop One Loan at a Time": { "main": [[], [{ "node": "Sign Claim Before Send", "type": "main", "index": 0 }]] },
+    "Sign Claim Before Send": { "main": [[{ "node": "POST Reminder Claim", "type": "main", "index": 0 }]] },
+    "POST Reminder Claim": {
+      "main": [[{ "node": "Claim Granted?", "type": "main", "index": 0 }]]
+    },
+    "Claim Granted?": {
+      "main": [
+        [{ "node": "Compose Reminder Email", "type": "main", "index": 0 }],
+        [{ "node": "Loop One Loan at a Time", "type": "main", "index": 0 }]
+      ]
+    },
+    "Compose Reminder Email": { "main": [[{ "node": "Send Overdue Email (Mailpit)", "type": "main", "index": 0 }]] },
+    "Send Overdue Email (Mailpit)": {
+      "main": [
+        [{ "node": "Sign Status Delivered", "type": "main", "index": 0 }],
+        [{ "node": "Sign Status Failed", "type": "main", "index": 0 }]
+      ]
+    },
+    "Sign Status Delivered": { "main": [[{ "node": "POST Reminder Status", "type": "main", "index": 0 }]] },
+    "Sign Status Failed": { "main": [[{ "node": "POST Reminder Status", "type": "main", "index": 0 }]] },
+    "POST Reminder Status": {
+      "main": [[{ "node": "Loop One Loan at a Time", "type": "main", "index": 0 }]]
+    }
+  }
+}

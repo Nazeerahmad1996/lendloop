@@ -1,0 +1,84 @@
+services:
+  mailpit:
+    image: axllent/mailpit:v1.21
+    container_name: lendloop-mailpit
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "true"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+
+  # Imports credentials and workflows once, activates 01 and 02, then exits.
+  n8n-init:
+    image: n8nio/n8n:1.88.0
+    container_name: lendloop-n8n-init
+    restart: "no"
+    user: node
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        set -e &&
+        SENTINEL=/home/node/.n8n/.lendloop-init-v1 &&
+        if [ -f "$$SENTINEL" ]; then
+          echo "n8n already bootstrapped ($$SENTINEL); skipping import." &&
+          exit 0;
+        fi &&
+        echo "Importing Mailpit SMTP credential..." &&
+        n8n import:credentials --input=/import/credentials/mailpit-smtp.json &&
+        echo "Importing error handler first (so errorWorkflow ID exists)..." &&
+        n8n import:workflow --input=/import/workflows/03-error-handler.json &&
+        echo "Importing request notifications & overdue reminders..." &&
+        n8n import:workflow --input=/import/workflows/01-request-notifications.json &&
+        n8n import:workflow --input=/import/workflows/02-overdue-reminders.json &&
+        echo "Activating webhook & scheduled workflows..." &&
+        n8n update:workflow --id=lendloopReqNotif --active=true &&
+        n8n update:workflow --id=lendloopOverdueR --active=true &&
+        touch "$$SENTINEL" &&
+        echo "n8n bootstrap complete."
+    environment:
+      TZ: UTC
+      GENERIC_TIMEZONE: UTC
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
+    volumes:
+      - ./n8n:/import:ro
+      - n8n_data:/home/node/.n8n
+
+  n8n:
+    image: n8nio/n8n:1.88.0
+    container_name: lendloop-n8n
+    restart: unless-stopped
+    depends_on:
+      mailpit:
+        condition: service_started
+      n8n-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:5678:5678"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: UTC
+      GENERIC_TIMEZONE: UTC
+      WEBHOOK_URL: http://localhost:5678/
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
+      # Local dev only so exported JSON workflows can read HMAC env vars directly.
+      # In production, set N8N_BLOCK_ENV_ACCESS_IN_NODE=true and use n8n Credentials / task runners.
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      N8N_RUNNERS_ENABLED: "false"
+      # Don't retain successful execution payloads long-term.
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_ON_PROGRESS: "false"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "72"
+      # HMAC secrets and Convex HTTP Actions base URL (port 3211)
+      LENDLOOP_OUTBOUND_HMAC_SECRET: ${LENDLOOP_OUTBOUND_HMAC_SECRET:?Set LENDLOOP_OUTBOUND_HMAC_SECRET in .env}
+      LENDLOOP_INBOUND_HMAC_SECRET: ${LENDLOOP_INBOUND_HMAC_SECRET:?Set LENDLOOP_INBOUND_HMAC_SECRET in .env}
+      CONVEX_SITE_URL: ${CONVEX_SITE_URL:-http://host.docker.internal:3211}
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+volumes:
+  n8n_data:

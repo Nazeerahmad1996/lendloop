@@ -1,0 +1,91 @@
+{
+  "id": "lendloopErrHndlr",
+  "name": "03 - LendLoop Error Handler",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "node-error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [180, 300],
+      "parameters": {}
+    },
+    {
+      "id": "node-sanitize-sign",
+      "name": "Sanitize & Sign Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst scrub = (s, max) => String(s || '')\n  .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g, '[redacted-email]')\n  .replace(/sha256=[0-9a-fA-F]{16,}/g, 'sha256=[redacted]')\n  .replace(/Bearer\\s+\\S+/gi, 'Bearer [redacted]')\n  .replace(/Basic\\s+\\S+/gi, 'Basic [redacted]')\n  .replace(/:\\/\\/[^/\\s@]+@/g, '://[redacted]@')\n  .replace(/\\?[^\\s\"']+/g, '?[redacted]')\n  .replace(/[\\u0000-\\u001F\\u007F]/g, ' ')\n  .replace(/\\s+/g, ' ')\n  .trim()\n  .slice(0, max);\nconst raw = $input.first().json || {};\nconst exec = raw.execution || {};\nconst wf = raw.workflow || {};\nconst err = exec.error || (raw.trigger && raw.trigger.error) || {};\nconst executionId = scrub(exec.id || String(Date.now()), 64);\nconst workflowName = scrub(wf.name || 'Unknown workflow', 80);\nconst lastNodeExecuted = scrub(exec.lastNodeExecuted || 'unknown', 80);\nconst message = scrub(err.message || 'Unhandled n8n workflow error', 500);\nconst idempotencyKey = `workflow-error:${executionId}`;\nconst payload = {\n  idempotencyKey,\n  workflowName,\n  lastNodeExecuted,\n  executionId,\n  message,\n};\nconst secret = $env.LENDLOOP_INBOUND_HMAC_SECRET || '';\nconst baseUrl = ($env.CONVEX_SITE_URL || 'http://host.docker.internal:3211').replace(/\\/$/, '');\nconst pathWithQuery = '/api/n8n/workflow-error';\nconst signedRawBody = JSON.stringify(payload);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst canonical = `v1.inbound_from_n8n.${timestamp}.POST.${pathWithQuery}.${idempotencyKey}.${signedRawBody}`;\nconst signature = secret.length >= 32\n  ? 'sha256=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex')\n  : '';\nconst opsSubject = scrub(`[LendLoop Alert] ${workflowName} failed at ${lastNodeExecuted}`, 120);\nconst opsText = `Workflow: ${workflowName}\\nExecution: ${executionId}\\nNode: ${lastNodeExecuted}\\nError (sanitized): ${message}\\nOccurred: ${new Date().toISOString()}`;\nreturn [{ json: { url: `${baseUrl}${pathWithQuery}`, timestamp, signature, idempotencyKey, signedRawBody, opsSubject, opsText } }];"
+      }
+    },
+    {
+      "id": "node-post-error",
+      "name": "POST Workflow Error to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [740, 200],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $json.timestamp }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $json.signature }}" },
+            { "name": "X-LendLoop-Idempotency-Key", "value": "={{ $json.idempotencyKey }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.signedRawBody }}",
+        "options": { "timeout": 10000 }
+      }
+    },
+    {
+      "id": "node-ops-email",
+      "name": "Send Ops Alert Email (Mailpit)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [740, 400],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "smtp": {
+          "id": "lendloopMailpitSmtp",
+          "name": "LendLoop Mailpit SMTP"
+        }
+      },
+      "parameters": {
+        "fromEmail": "alerts@lendloop.local",
+        "toEmail": "ops@lendloop.local",
+        "subject": "={{ $json.opsSubject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.opsText }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Sanitize & Sign Error", "type": "main", "index": 0 }]]
+    },
+    "Sanitize & Sign Error": {
+      "main": [
+        [
+          { "node": "POST Workflow Error to Convex", "type": "main", "index": 0 },
+          { "node": "Send Ops Alert Email (Mailpit)", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  }
+}

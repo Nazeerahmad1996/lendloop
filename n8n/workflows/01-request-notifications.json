@@ -1,0 +1,279 @@
+{
+  "id": "lendloopReqNotif",
+  "name": "01 - LendLoop Request Notifications",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lendloopErrHndlr"
+  },
+  "nodes": [
+    {
+      "id": "node-webhook-in",
+      "name": "Webhook Request Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 300],
+      "webhookId": "lendloop-request-event",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-request-event",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "node-verify-hmac",
+      "name": "Verify HMAC Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [380, 300],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_OUTBOUND_HMAC_SECRET || '';\nif (secret.length < 32) {\n  return [{ json: { valid: false, reason: 'secret_not_configured' } }];\n}\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst timestamp = String(headers['x-lendloop-timestamp'] || '');\nconst signature = String(headers['x-lendloop-signature'] || '');\nconst idempotencyKey = String(headers['x-lendloop-idempotency-key'] || '');\nif (!/^\\d{10}$/.test(timestamp) || !/^sha256=[0-9a-f]{64}$/.test(signature) || !/^[A-Za-z0-9:;_-]{1,200}$/.test(idempotencyKey)) {\n  return [{ json: { valid: false, reason: 'invalid_headers' } }];\n}\nconst nowSec = Math.floor(Date.now() / 1000);\nconst ageSec = nowSec - Number(timestamp);\nif (ageSec > 300 || ageSec < -30) {\n  return [{ json: { valid: false, reason: 'timestamp_out_of_window' } }];\n}\nlet rawBody = '';\ntry {\n  const buf = await this.helpers.getBinaryDataBuffer(0, 'data');\n  rawBody = buf.toString('utf8');\n} catch {\n  return [{ json: { valid: false, reason: 'missing_raw_body' } }];\n}\nlet pathname = '/webhook/lendloop-request-event';\nlet search = '';\nif (typeof item.json.webhookUrl === 'string' && item.json.webhookUrl) {\n  const m = item.json.webhookUrl.match(/^https?:\\/\\/[^/?#]+([^?#]*)(\\?[^#]*)?/i);\n  if (m) {\n    pathname = m[1] || pathname;\n    search = m[2] || '';\n  }\n}\nif (!search && item.json.query && typeof item.json.query === 'object') {\n  const parts = [];\n  const enc = (v) => encodeURIComponent(String(v)).replace(/%20/g, '+');\n  for (const [k, v] of Object.entries(item.json.query)) {\n    if (Array.isArray(v)) { for (const x of v) parts.push(`${enc(k)}=${enc(x)}`); }\n    else if (v !== undefined && v !== null) parts.push(`${enc(k)}=${enc(v)}`);\n  }\n  if (parts.length > 0) search = `?${parts.join('&')}`;\n}\nconst pathWithQuery = `${pathname}${search}`;\nconst canonical = `v1.outbound_to_n8n.${timestamp}.POST.${pathWithQuery}.${idempotencyKey}.${rawBody}`;\nconst expectedHex = crypto.createHmac('sha256', secret).update(canonical).digest('hex');\nconst receivedBuf = Buffer.from(signature.slice(7), 'hex');\nconst expectedBuf = Buffer.from(expectedHex, 'hex');\nlet valid = false;\ntry {\n  if (receivedBuf.length === 32 && expectedBuf.length === 32) {\n    valid = crypto.timingSafeEqual(receivedBuf, expectedBuf);\n  }\n} catch {\n  valid = false;\n}\nif (!valid) {\n  return [{ json: { valid: false, reason: 'signature_mismatch' } }];\n}\nlet payload = null;\ntry {\n  payload = JSON.parse(rawBody);\n} catch {\n  return [{ json: { valid: false, reason: 'invalid_json' } }];\n}\nif (!payload || typeof payload !== 'object' || payload.idempotencyKey !== idempotencyKey) {\n  return [{ json: { valid: false, reason: 'idempotency_key_mismatch' } }];\n}\nreturn [{ json: { valid: true, payload, idempotencyKey } }];"
+      }
+    },
+    {
+      "id": "node-if-valid",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [600, 300],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-valid",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-respond-401",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [820, 460],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: 'Unauthorized' } }}",
+        "options": { "responseCode": 401 }
+      }
+    },
+    {
+      "id": "node-respond-202",
+      "name": "Respond 202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [820, 220],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, accepted: true, idempotencyKey: $json.idempotencyKey } }}",
+        "options": { "responseCode": 202 }
+      }
+    },
+    {
+      "id": "node-sign-claim",
+      "name": "Sign Notification Claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1040, 220],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_INBOUND_HMAC_SECRET || '';\nif (secret.length < 32) throw new Error('LENDLOOP_INBOUND_HMAC_SECRET not configured');\nconst baseUrl = ($env.CONVEX_SITE_URL || 'http://host.docker.internal:3211').replace(/\\/$/, '');\nconst pathWithQuery = '/api/n8n/notification-claim';\nconst input = $input.first().json;\nconst idempotencyKey = input.idempotencyKey;\nconst signedRawBody = JSON.stringify({ idempotencyKey });\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst canonical = `v1.inbound_from_n8n.${timestamp}.POST.${pathWithQuery}.${idempotencyKey}.${signedRawBody}`;\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex');\nreturn [{ json: { url: `${baseUrl}${pathWithQuery}`, timestamp, signature, idempotencyKey, signedRawBody } }];"
+      }
+    },
+    {
+      "id": "node-post-claim",
+      "name": "POST Notification Claim",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1260, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $json.timestamp }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $json.signature }}" },
+            { "name": "X-LendLoop-Idempotency-Key", "value": "={{ $json.idempotencyKey }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.signedRawBody }}",
+        "options": { "timeout": 10000 }
+      }
+    },
+    {
+      "id": "node-if-claimed",
+      "name": "Notification Claimed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1480, 220],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-claimed",
+              "leftValue": "={{ $json.claimed === true }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "node-compose-email",
+      "name": "Compose Minimal Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1700, 220],
+      "parameters": {
+        "jsCode": "const strip = (s, max) => String(s || '').replace(/[\\u0000-\\u001F\\u007F]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, max);\nconst p = $('Verify HMAC Signature').first().json.payload;\nconst tool = strip(p.toolName, 80);\nconst to = strip(p.recipientEmail, 120);\nconst you = strip(p.recipientFirstName, 40) || 'Neighbor';\nconst other = strip(p.counterpartyFirstName, 40) || 'A neighbor';\nlet subject = 'LendLoop update';\nlet text = '';\nswitch (p.eventType) {\n  case 'request_created':\n    subject = `Borrow request: ${tool}`;\n    text = `Hi ${you},\\n\\n${other} requested to borrow \"${tool}\" from ${p.startDate} to ${p.endDate}.\\n\\nSign in to LendLoop to approve or decline.`;\n    break;\n  case 'request_approved':\n    subject = `Approved: ${tool}`;\n    text = `Hi ${you},\\n\\n${other} approved your request for \"${tool}\" (${p.startDate} to ${p.endDate}).`;\n    break;\n  case 'request_declined':\n    subject = `Update on request: ${tool}`;\n    text = `Hi ${you},\\n\\nYour request for \"${tool}\" (${p.startDate} to ${p.endDate}) was declined.`;\n    break;\n  case 'loan_returned':\n    subject = `Returned: ${tool}`;\n    text = `Hi ${you},\\n\\n${other} marked \"${tool}\" as returned. Thanks for sharing with the neighborhood!`;\n    break;\n  default:\n    subject = `LendLoop update: ${tool}`;\n    text = `Hi ${you},\\n\\nThere is an update on \"${tool}\" in LendLoop.`;\n}\nreturn [{ json: { idempotencyKey: p.idempotencyKey, toEmail: to, subject: strip(subject, 120), textBody: text } }];"
+      }
+    },
+    {
+      "id": "node-send-email",
+      "name": "Send Email (Mailpit)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1920, 220],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "smtp": {
+          "id": "lendloopMailpitSmtp",
+          "name": "LendLoop Mailpit SMTP"
+        }
+      },
+      "parameters": {
+        "fromEmail": "noreply@lendloop.local",
+        "toEmail": "={{ $json.toEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.textBody }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "node-sign-delivered",
+      "name": "Sign Status Delivered",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 140],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_INBOUND_HMAC_SECRET || '';\nif (secret.length < 32) throw new Error('LENDLOOP_INBOUND_HMAC_SECRET not configured');\nconst baseUrl = ($env.CONVEX_SITE_URL || 'http://host.docker.internal:3211').replace(/\\/$/, '');\nconst pathWithQuery = '/api/n8n/notification-status';\nconst idempotencyKey = $('Compose Minimal Email').first().json.idempotencyKey;\nconst payload = { idempotencyKey, status: 'delivered', executionId: String($execution.id || 'local') };\nconst signedRawBody = JSON.stringify(payload);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst canonical = `v1.inbound_from_n8n.${timestamp}.POST.${pathWithQuery}.${idempotencyKey}.${signedRawBody}`;\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex');\nreturn [{ json: { url: `${baseUrl}${pathWithQuery}`, timestamp, signature, idempotencyKey, signedRawBody } }];"
+      }
+    },
+    {
+      "id": "node-sign-failed",
+      "name": "Sign Status Failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 320],
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_INBOUND_HMAC_SECRET || '';\nif (secret.length < 32) throw new Error('LENDLOOP_INBOUND_HMAC_SECRET not configured');\nconst baseUrl = ($env.CONVEX_SITE_URL || 'http://host.docker.internal:3211').replace(/\\/$/, '');\nconst pathWithQuery = '/api/n8n/notification-status';\nconst idempotencyKey = $('Compose Minimal Email').first().json.idempotencyKey;\nconst rawErr = $input.first().json && $input.first().json.error;\nconst errorMsg = String(typeof rawErr === 'string' ? rawErr : (rawErr && rawErr.message) || 'SMTP notification delivery failed').slice(0, 200);\nconst payload = { idempotencyKey, status: 'failed', executionId: String($execution.id || 'local'), error: errorMsg };\nconst signedRawBody = JSON.stringify(payload);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst canonical = `v1.inbound_from_n8n.${timestamp}.POST.${pathWithQuery}.${idempotencyKey}.${signedRawBody}`;\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(canonical).digest('hex');\nreturn [{ json: { url: `${baseUrl}${pathWithQuery}`, timestamp, signature, idempotencyKey, signedRawBody } }];"
+      }
+    },
+    {
+      "id": "node-post-status",
+      "name": "POST Notification Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2400, 220],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "X-LendLoop-Timestamp", "value": "={{ $json.timestamp }}" },
+            { "name": "X-LendLoop-Signature", "value": "={{ $json.signature }}" },
+            { "name": "X-LendLoop-Idempotency-Key", "value": "={{ $json.idempotencyKey }}" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.signedRawBody }}",
+        "options": { "timeout": 10000 }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook Request Event": {
+      "main": [[{ "node": "Verify HMAC Signature", "type": "main", "index": 0 }]]
+    },
+    "Verify HMAC Signature": {
+      "main": [[{ "node": "Signature Valid?", "type": "main", "index": 0 }]]
+    },
+    "Signature Valid?": {
+      "main": [
+        [{ "node": "Respond 202 Accepted", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Respond 202 Accepted": {
+      "main": [[{ "node": "Sign Notification Claim", "type": "main", "index": 0 }]]
+    },
+    "Sign Notification Claim": {
+      "main": [[{ "node": "POST Notification Claim", "type": "main", "index": 0 }]]
+    },
+    "POST Notification Claim": {
+      "main": [[{ "node": "Notification Claimed?", "type": "main", "index": 0 }]]
+    },
+    "Notification Claimed?": {
+      "main": [
+        [{ "node": "Compose Minimal Email", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Compose Minimal Email": {
+      "main": [[{ "node": "Send Email (Mailpit)", "type": "main", "index": 0 }]]
+    },
+    "Send Email (Mailpit)": {
+      "main": [
+        [{ "node": "Sign Status Delivered", "type": "main", "index": 0 }],
+        [{ "node": "Sign Status Failed", "type": "main", "index": 0 }]
+      ]
+    },
+    "Sign Status Delivered": {
+      "main": [[{ "node": "POST Notification Status", "type": "main", "index": 0 }]]
+    },
+    "Sign Status Failed": {
+      "main": [[{ "node": "POST Notification Status", "type": "main", "index": 0 }]]
+    }
+  }
+}
