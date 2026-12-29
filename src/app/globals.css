@@ -1,0 +1,190 @@
+@import "tailwindcss";
+
+@custom-variant hover {
+  @media (hover: hover) and (pointer: fine) {
+    &:hover {
+      @slot;
+    }
+  }
+}
+
+@theme inline {
+  --font-sans: var(--font-geist), ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: #FFFFFF;
+  --color-surface: #F7F7F8;
+  --color-surface-hover: #EFEFF1;
+  --color-line: #EAEAEC;
+  --color-line-strong: #D4D4D8;
+  --color-ink: #111113;
+  --color-ink-hover: #27272A;
+  --color-ink-2: #52525B;
+  --color-ink-3: #6E6E77;
+
+  --color-ring-focus: #2563EB;
+  --color-ok: #047857;
+  --color-ok-soft: #ECFDF5;
+  --color-warn: #B45309;
+  --color-warn-soft: #FFFBEB;
+  --color-pending: #1D4ED8;
+  --color-pending-soft: #EFF6FF;
+  --color-danger: #BE123C;
+  --color-danger-soft: #FFF1F2;
+
+  --ease-out-quart: cubic-bezier(0.23, 1, 0.32, 1);
+  --duration-press: 150ms;
+  --duration-ui: 200ms;
+  --duration-exit: 140ms;
+
+  --z-sticky: 20;
+  --z-modal: 40;
+  --z-toast: 50;
+}
+
+html {
+  scrollbar-gutter: stable;
+  scrollbar-color: #D4D4D8 transparent;
+  scrollbar-width: thin;
+}
+
+html,
+body {
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  color-scheme: light;
+}
+
+body {
+  min-height: 100dvh;
+}
+
+::selection {
+  background-color: rgba(37, 99, 235, 0.14);
+  color: var(--color-ink);
+}
+
+input,
+textarea {
+  caret-color: var(--color-ink);
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  touch-action: manipulation;
+}
+
+.ll-modal-backdrop {
+  opacity: 1;
+  transition: opacity var(--duration-ui) var(--ease-out-quart);
+  @starting-style {
+    opacity: 0;
+  }
+}
+.ll-modal-backdrop[data-state="closing"] {
+  opacity: 0;
+  transition-duration: var(--duration-exit);
+}
+
+.ll-modal-panel {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transform-origin: center;
+  transition:
+    opacity var(--duration-ui) var(--ease-out-quart),
+    transform var(--duration-ui) var(--ease-out-quart);
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.97) translateY(6px);
+  }
+}
+.ll-modal-panel[data-state="closing"] {
+  opacity: 0;
+  transform: scale(0.98) translateY(4px);
+  transition-duration: var(--duration-exit);
+}
+
+.ll-toast {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 220ms var(--ease-out-quart),
+    transform 220ms var(--ease-out-quart);
+  @starting-style {
+    opacity: 0;
+    transform: translateY(100%) scale(0.98);
+  }
+}
+.ll-toast[data-state="closing"] {
+  opacity: 0;
+  transform: translateY(24%) scale(0.98);
+  transition-duration: 150ms;
+}
+
+.ll-inline-alert {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity 150ms var(--ease-out-quart),
+    transform 150ms var(--ease-out-quart);
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+}
+
+.ll-disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--duration-ui) var(--ease-out-quart),
+    opacity 160ms var(--ease-out-quart);
+}
+.ll-disclosure[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.ll-disclosure-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+@keyframes ll-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.ll-spinner {
+  animation: ll-spin 600ms linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ll-modal-panel,
+  .ll-toast,
+  .ll-inline-alert {
+    transform: none !important;
+    transition: opacity 150ms ease;
+    @starting-style {
+      opacity: 0;
+      transform: none;
+    }
+  }
+  .ll-modal-panel[data-state="closing"],
+  .ll-toast[data-state="closing"] {
+    transform: none !important;
+    transition-duration: 120ms;
+  }
+  .ll-disclosure {
+    transition: opacity 120ms ease;
+  }
+  .ll-spinner {
+    animation-duration: 1.5s;
+  }
+  .animate-pulse {
+    animation: none;
+  }
+}
